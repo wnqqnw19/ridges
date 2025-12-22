@@ -4,18 +4,20 @@ import click
 import asyncio
 import pathlib
 import traceback
+import sys
+import requests
 import utils.logger as logger
 
 from uuid import uuid4
 from datetime import datetime
 from typing import List, Optional
-from evaluator.models import EvaluationRunException
+from models.problem import ProblemTestResultStatus
+from evaluator.models import EvaluationRunException, Sandbox
 from evaluator.sandbox.sandbox_manager import SandboxManager
 from evaluator.problem_suites.problem_suite import ProblemSuite
-from models.problem import ProblemDifficulty, ProblemTestResultStatus
+from evaluator.problem_suites.polyglot.polyglot_suite import PolyglotSuite
 from models.evaluation_run import EvaluationRun, EvaluationRunStatus, EvaluationRunErrorCode
-from evaluator.problem_suites.swebench_verified.swebench_verified_suite import SWEBENCH_VERIFIED_SUITE
-from evaluator.problem_suites.polyglot.polyglot_suite import POLYGLOT_JS_SUITE, POLYGLOT_PY_SUITE, POLYGLOT_JS_UNPATCHED_SUITE, POLYGLOT_PY_UNPATCHED_SUITE
+from evaluator.problem_suites.swebench_verified.swebench_verified_suite import SWEBenchVerifiedSuite
 
 
 
@@ -27,23 +29,91 @@ evaluation_id = uuid4()
 
 
 
-# Options
 global inference_gateway_url
 global agent_path
 global agent_code
 global running_agent_timeout_seconds
 global running_eval_timeout_seconds
 global include_solutions
-global include_tests
-global polyglot_unpatched
-
-global problem_suites
+global show_logs
 
 
 
 class LocalEvaluationRun(EvaluationRun):
     agent_logs: Optional[str] = None
     eval_logs: Optional[str] = None
+
+
+async def stream_container_logs(container, prefix: str = ""):
+    """Stream logs from a Docker container in real-time."""
+    try:
+        for line in container.logs(stream=True, follow=True):
+            decoded_line = line.decode('utf-8', errors='replace').rstrip()
+            if decoded_line:
+                print(f"{prefix}{decoded_line}", flush=True)
+    except Exception as e:
+        # Container might have stopped or been removed
+        pass
+
+
+async def run_sandbox_with_streaming(
+    sandbox_manager: SandboxManager,
+    sandbox: Sandbox,
+    timeout_seconds: int,
+    log_prefix: str = "",
+    stream_logs: bool = True
+):
+    """Run a sandbox and optionally stream logs in real-time."""
+    import json
+    from evaluator.models import SandboxResultWithLogs
+    from utils.temp import delete_temp_dir
+    
+    container = sandbox.container
+    
+    # Start streaming logs in background if enabled
+    stream_task = None
+    if stream_logs:
+        stream_task = asyncio.create_task(stream_container_logs(container, log_prefix))
+    
+    try:
+        # Wait for container to finish
+        await asyncio.to_thread(container.wait, timeout=timeout_seconds)
+        
+        # Cancel streaming task
+        if stream_task:
+            stream_task.cancel()
+            try:
+                await stream_task
+            except asyncio.CancelledError:
+                pass
+        
+        # Load output.json
+        temp_output_json_path = os.path.join(sandbox.temp_dir, "output.json")
+        with open(temp_output_json_path, "r") as f:
+            output = json.load(f)
+        
+        # Get all logs
+        logs = container.logs().decode("utf-8")
+        
+        result = SandboxResultWithLogs(**output, logs=logs)
+        
+        return result
+    except Exception as e:
+        # Cancel streaming task on error
+        if stream_task:
+            stream_task.cancel()
+            try:
+                await stream_task
+            except asyncio.CancelledError:
+                pass
+        raise
+    finally:
+        # Clean up container (but don't delete temp_dir - that's handled by the caller)
+        try:
+            container.stop()
+            container.remove()
+        except:
+            pass
 
 
 
@@ -88,9 +158,7 @@ async def run_local_evaluation_run(sandbox_manager: SandboxManager, problem_suit
             problem, 
             evaluation_run.evaluation_run_id,
             agent_code,
-            running_agent_timeout_seconds,
-            include_solutions=include_solutions,
-            include_tests=include_tests
+            include_solution=include_solutions
         )
         logger.info(f"[{problem_name}] Finished initializing agent")
 
@@ -98,11 +166,59 @@ async def run_local_evaluation_run(sandbox_manager: SandboxManager, problem_suit
         evaluation_run.started_running_agent_at = datetime.now()
 
         logger.info(f"[{problem_name}] Running agent...")
-        patch, agent_logs = await asyncio.to_thread(
-            problem_suite.run_agent_sandbox,
-            sandbox_manager,
-            agent_sandbox
-        )
+        
+        # Stream logs in real-time if enabled
+        if show_logs:
+            print(f"\n{'='*80}")
+            print(f"[{problem_name}] AGENT LOGS (streaming)")
+            print(f"{'='*80}")
+        
+        # Run sandbox with optional streaming
+        if show_logs:
+            # Use custom streaming function
+            try:
+                sandbox_result_with_logs = await run_sandbox_with_streaming(
+                    sandbox_manager,
+                    agent_sandbox,
+                    timeout_seconds=running_agent_timeout_seconds,
+                    log_prefix=f"[{problem_name}] ",
+                    stream_logs=True
+                )
+                
+                # Handle the result
+                if not sandbox_result_with_logs.success:
+                    raise EvaluationRunException(
+                        EvaluationRunErrorCode.AGENT_EXCEPTION_RUNNING_AGENT,
+                        f"{EvaluationRunErrorCode.AGENT_EXCEPTION_RUNNING_AGENT.get_error_message()}: {sandbox_result_with_logs.error}\n\nTraceback:\n{sandbox_result_with_logs.traceback}"
+                    )
+                
+                patch = sandbox_result_with_logs.output
+                agent_logs = sandbox_result_with_logs.logs
+            except requests.exceptions.ConnectionError:
+                # Docker timeout bug workaround
+                raise EvaluationRunException(
+                    EvaluationRunErrorCode.AGENT_TIMEOUT_RUNNING_AGENT,
+                    f"{EvaluationRunErrorCode.AGENT_TIMEOUT_RUNNING_AGENT.get_error_message()}: The agent exceeded the timeout of {running_agent_timeout_seconds} seconds."
+                )
+            
+            # Clean up temp directory
+            from utils.temp import delete_temp_dir
+            try:
+                delete_temp_dir(agent_sandbox.temp_dir)
+            except:
+                pass
+        else:
+            # Use standard method
+            patch, agent_logs = await asyncio.to_thread(
+                problem_suite.run_agent_sandbox,
+                sandbox_manager,
+                agent_sandbox,
+                timeout_seconds=running_agent_timeout_seconds
+            )
+        
+        if show_logs:
+            print(f"{'='*80}\n")
+        
         logger.info(f"[{problem_name}] Finished running agent: {len(patch.splitlines())} line(s) of patch, {len(agent_logs.splitlines())} line(s) of agent logs")
 
         evaluation_run.patch = patch
@@ -117,8 +233,7 @@ async def run_local_evaluation_run(sandbox_manager: SandboxManager, problem_suit
             sandbox_manager,
             problem,
             evaluation_run.evaluation_run_id,
-            patch,
-            running_eval_timeout_seconds
+            patch
         )
         logger.info(f"[{problem_name}] Finished initializing evaluation")
 
@@ -126,11 +241,62 @@ async def run_local_evaluation_run(sandbox_manager: SandboxManager, problem_suit
         evaluation_run.started_running_eval_at = datetime.now()
 
         logger.info(f"[{problem_name}] Running evaluation...")
-        test_results, eval_logs = await asyncio.to_thread(
-            problem_suite.run_eval_sandbox,
-            sandbox_manager,
-            eval_sandbox
-        )
+        
+        # Stream logs in real-time if enabled
+        if show_logs:
+            print(f"\n{'='*80}")
+            print(f"[{problem_name}] EVALUATION LOGS (streaming)")
+            print(f"{'='*80}")
+        
+        # Run evaluation with optional streaming
+        # Note: eval sandbox might be a different type (e.g., SWEBenchVerifiedEvaluationSandbox)
+        # So we need to handle it differently
+        if show_logs and hasattr(eval_sandbox, 'container') and hasattr(eval_sandbox, 'temp_dir'):
+            # For PolyglotSuite, eval_sandbox is a Sandbox with container
+            try:
+                sandbox_result_with_logs = await run_sandbox_with_streaming(
+                    sandbox_manager,
+                    eval_sandbox,
+                    timeout_seconds=running_eval_timeout_seconds,
+                    log_prefix=f"[{problem_name}] ",
+                    stream_logs=True
+                )
+                
+                # Parse test results
+                from models.problem import ProblemTestResult
+                test_results = [ProblemTestResult(**test) for test in sandbox_result_with_logs.output]
+                eval_logs = sandbox_result_with_logs.logs
+                
+                if not sandbox_result_with_logs.success:
+                    raise EvaluationRunException(
+                        EvaluationRunErrorCode.AGENT_EXCEPTION_RUNNING_EVAL,
+                        f"{EvaluationRunErrorCode.AGENT_EXCEPTION_RUNNING_EVAL.get_error_message()}: {sandbox_result_with_logs.error}\n\nTraceback:\n{sandbox_result_with_logs.traceback}"
+                    )
+            except requests.exceptions.ConnectionError:
+                # Docker timeout bug workaround
+                raise EvaluationRunException(
+                    EvaluationRunErrorCode.AGENT_TIMEOUT_RUNNING_EVAL,
+                    f"{EvaluationRunErrorCode.AGENT_TIMEOUT_RUNNING_EVAL.get_error_message()}: The agent exceeded the timeout of {running_eval_timeout_seconds} seconds."
+                )
+            
+            # Clean up temp directory
+            from utils.temp import delete_temp_dir
+            try:
+                delete_temp_dir(eval_sandbox.temp_dir)
+            except:
+                pass
+        else:
+            # Use standard method
+            test_results, eval_logs = await asyncio.to_thread(
+                problem_suite.run_eval_sandbox,
+                sandbox_manager,
+                eval_sandbox,
+                timeout_seconds=running_eval_timeout_seconds
+            )
+        
+        if show_logs:
+            print(f"{'='*80}\n")
+        
         num_passed = sum(1 for test in test_results if test.status == ProblemTestResultStatus.PASS)
         num_failed = sum(1 for test in test_results if test.status == ProblemTestResultStatus.FAIL)
         num_skipped = sum(1 for test in test_results if test.status == ProblemTestResultStatus.SKIP)
@@ -207,12 +373,18 @@ async def run_problems(agent_code: str, problem_names: List[str]):
     
     sandbox_manager = SandboxManager(inference_gateway_url)
 
-    SWEBENCH_VERIFIED_SUITE.prebuild_problem_images(problem_names)
+    datasets_path = pathlib.Path(__file__).parent / "evaluator" / "datasets"
+
+    polyglot_py_suite = PolyglotSuite(datasets_path / "polyglot_py")
+    polyglot_js_suite = PolyglotSuite(datasets_path / "polyglot_js")
+    swebench_verified_suite = SWEBenchVerifiedSuite(datasets_path / "swebench_verified")
+
+    swebench_verified_suite.prebuild_problem_images(problem_names)
 
     tasks = []
 
     for problem_name in problem_names:
-        tasks.append(asyncio.create_task(run_local_evaluation_run(sandbox_manager, problem_suites, problem_name)))
+        tasks.append(asyncio.create_task(run_local_evaluation_run(sandbox_manager, [polyglot_py_suite, polyglot_js_suite, swebench_verified_suite], problem_name)))
 
     await asyncio.gather(*tasks)
 
@@ -224,18 +396,15 @@ async def run_problems(agent_code: str, problem_names: List[str]):
 @click.option("--agent-timeout", default=2400, type=int, help="The timeout in seconds for running the agent, in seconds")
 @click.option("--eval-timeout", default=600, type=int, help="The timeout in seconds for running the evaluation, in seconds")
 @click.option("--include-solutions", "_include_solutions", is_flag=True, help="Whether or not to include solutions in the evaluation")
-@click.option("--include-tests", "_include_tests", is_flag=True, help="Whether or not to include tests in the evaluation")
-@click.option("--polyglot-unpatched", "polyglot_unpatched", is_flag=True, help="Whether or not to use the unpatched Polyglot suite")
-def cli(inference_url: str, _agent_path: str, agent_timeout: int, eval_timeout: int, _include_solutions: bool, _include_tests: bool, polyglot_unpatched: bool):
+@click.option("--no-show-logs", "_no_show_logs", is_flag=True, default=False, help="Disable printing agent and evaluation logs to console")
+def cli(inference_url: str, _agent_path: str, agent_timeout: int, eval_timeout: int, _include_solutions: bool, _no_show_logs: bool):
     global inference_gateway_url
     global agent_path
     global agent_code
     global running_agent_timeout_seconds
     global running_eval_timeout_seconds
     global include_solutions
-    global include_tests
-
-    global problem_suites
+    global show_logs
 
     inference_gateway_url = inference_url
     agent_path = _agent_path
@@ -244,19 +413,10 @@ def cli(inference_url: str, _agent_path: str, agent_timeout: int, eval_timeout: 
     running_agent_timeout_seconds = agent_timeout
     running_eval_timeout_seconds = eval_timeout
     include_solutions = _include_solutions
-    include_tests = _include_tests
+    show_logs = not _no_show_logs  # Show logs by default, unless --no-show-logs is used
 
     if include_solutions:
         logger.warning("Including Solutions!")
-
-    if include_tests:
-        logger.warning("Including Tests!")
-
-    if polyglot_unpatched:
-        logger.warning("Using Unpatched Polyglot Suite!")
-        problem_suites = [SWEBENCH_VERIFIED_SUITE, POLYGLOT_PY_UNPATCHED_SUITE, POLYGLOT_JS_UNPATCHED_SUITE]
-    else:
-        problem_suites = [SWEBENCH_VERIFIED_SUITE, POLYGLOT_PY_SUITE, POLYGLOT_JS_SUITE]
 
 
 
@@ -268,55 +428,16 @@ def test_problem(problem_name: str, num_runs: int):
 
 
 
+# TODO ADAM: There is a lot of redundant data in test_agent_problem_sets.json.
+#            We should rather make this file load the data from the source,
+#            which is the /evaluator/datasets directory.
 with open(pathlib.Path(__file__).parent / "test_agent_problem_sets.json", "r") as f:
     problem_sets = json.load(f)
-
-# Register all-polyglot-py and all-polyglot-js
-problem_sets["all-polyglot-py"] = [problem.name for problem in POLYGLOT_PY_SUITE.problems.values()]
-problem_sets["all-polyglot-js"] = [problem.name for problem in POLYGLOT_JS_SUITE.problems.values()]
-
-# Register all-swebench-verified, all-swebench-verified-easy, all-swebench-verified-medium, all-swebench-verified-hard, all-swebench-verified-impossible
-problem_sets["all-swebench-verified"] = [problem.name for problem in SWEBENCH_VERIFIED_SUITE.problems.values()]
-problem_sets["all-swebench-verified-easy"] = [problem.name for problem in SWEBENCH_VERIFIED_SUITE.problems.values() if problem.difficulty == ProblemDifficulty.EASY]
-problem_sets["all-swebench-verified-medium"] = [problem.name for problem in SWEBENCH_VERIFIED_SUITE.problems.values() if problem.difficulty == ProblemDifficulty.MEDIUM]
-problem_sets["all-swebench-verified-hard"] = [problem.name for problem in SWEBENCH_VERIFIED_SUITE.problems.values() if problem.difficulty == ProblemDifficulty.HARD]
-problem_sets["all-swebench-verified-impossible"] = [problem.name for problem in SWEBENCH_VERIFIED_SUITE.problems.values() if problem.difficulty == ProblemDifficulty.IMPOSSIBLE]
-
-
 
 @cli.command()
 @click.argument("problem_set_name", required=True, type=click.Choice(list(problem_sets.keys())))
 def test_problem_set(problem_set_name: str):
     asyncio.run(run_problems(agent_code, problem_sets[problem_set_name]))
-
-
-
-@cli.command()
-def list_problem_sets():
-    click.echo("\nAvailable Problem Sets:")
-    click.echo("=" * 80)
-    
-    max_name_length = max(len(name) for name in problem_sets.keys())
-    for problem_set_name in sorted(problem_sets.keys()):
-        num_problems = len(problem_sets[problem_set_name])
-        click.echo(f"  {problem_set_name:<{max_name_length}}    -    {num_problems:>4} problem(s)")
-    
-    click.echo("=" * 80)
-    click.echo(f"Total: {len(problem_sets)} problem set(s)\n")
-
-@cli.command()
-@click.argument("problem_set_name", required=True, type=click.Choice(list(problem_sets.keys())))
-def list_problems(problem_set_name: str):
-    problems = problem_sets[problem_set_name]
-    
-    click.echo(f"\nProblems in '{problem_set_name}':")
-    click.echo("=" * 80)
-    
-    for i, problem_name in enumerate(problems, 1):
-        click.echo(f"  {i:>3}. {problem_name}")
-    
-    click.echo("=" * 80)
-    click.echo(f"Total: {len(problems)} problem(s)\n")
 
 
 
